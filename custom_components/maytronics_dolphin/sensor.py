@@ -329,6 +329,11 @@ class DolphinFaultSensor(_DolphinDiagSensorBase):
         if ps is None or ps == PSState.OFF:
             return "off"
         code = self._code()
+        link = data.get("robot_link_error")
+        if link and working != WorkingStatus.FAULT and not code:
+            # The PS is on but the robot did not answer it, so "none" would
+            # claim a check that never happened.
+            return f"no reply from robot ({link})"
         if working != WorkingStatus.FAULT and not code:
             return "none"
         if code:
@@ -359,6 +364,7 @@ class DolphinFaultSensor(_DolphinDiagSensorBase):
             ),
             "internal_poll_ok": data.get("internal_poll_ok"),
             "internal_read_at": data.get("internal_read_at"),
+            "robot_link_error": data.get("robot_link_error"),
             "get_status_hex": data.get("get_status_hex"),
             "internal_hex": data.get("internal_hex"),
         }

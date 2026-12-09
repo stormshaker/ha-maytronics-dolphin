@@ -80,6 +80,7 @@ class DolphinCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         internal: InternalParamsSnapshot | None,
         fffc_raw: bytes | None,
         fffd_raw: bytes | None,
+        asked_robot: bool = False,
     ) -> dict[str, Any]:
         """Keep last good values when a read fails — failed read is not ``off``."""
         from .status_params import parse_get_status_working, resolve_working_status
@@ -164,6 +165,12 @@ class DolphinCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ),
             "settings": prev.get("settings") or {},
             "settings_read_at": prev.get("settings_read_at"),
+            # Only a full poll asks the robot; a PS_State-only poll keeps the last answer.
+            "robot_link_error": (
+                self._session.robot_link_error
+                if asked_robot
+                else prev.get("robot_link_error")
+            ),
         }
 
     def _finalize_payload(
@@ -272,6 +279,7 @@ class DolphinCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 internal=internal,
                 fffc_raw=fffc_raw,
                 fffd_raw=fffd_raw,
+                asked_robot=ps is not None and ps != PSState.OFF,
             )
             result = self._finalize_payload(merged)
             if (

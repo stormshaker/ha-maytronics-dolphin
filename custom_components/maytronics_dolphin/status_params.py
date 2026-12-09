@@ -6,7 +6,7 @@ import logging
 from dataclasses import dataclass
 from enum import StrEnum
 
-from .config_params import CleanMode, PSState, build_short_frame
+from .config_params import WRITE_ERRORS, CleanMode, PSState, build_short_frame
 from .const import SOP
 
 _LOGGER = logging.getLogger(__name__)
@@ -62,6 +62,39 @@ class InternalParamsSnapshot:
     phase_byte: int
     alt_clean_byte: int
     dolphin_error: int
+
+
+@dataclass(frozen=True)
+class ReplyError:
+    """A reply whose error byte (SOP+2) is not 0: the power supply has no robot data.
+
+    The codes match ``WRITE_ERRORS``. Seen on a PS with firmware 8.31, while the
+    robot was cleaning: 5 ``DOLPHIN_ACK_TIMEOUT``, 6 ``DOLPHIN_ACK_BAD_CSM`` and 14,
+    which is past the end of the APK's list.
+    """
+
+    code: int
+
+    @property
+    def name(self) -> str:
+        if 0 <= self.code < len(WRITE_ERRORS):
+            return WRITE_ERRORS[self.code]
+        return f"ERROR_{self.code}"
+
+
+def parse_reply_error(data: bytes, command_code: int) -> ReplyError | None:
+    """``ReplyError`` when ``data`` starts ``[SOP, cmd, err]`` with ``err`` not 0.
+
+    Status and internal-params replies carry the same error byte as the
+    ConfigParams ACKs. A non-zero byte is a complete answer: the power supply
+    asked the robot and got nothing usable, so retrying the request on
+    another characteristic cannot help.
+    """
+    if len(data) < 3 or data[0] != SOP or data[1] != (command_code & 0xFF):
+        return None
+    if data[2] == 0:
+        return None
+    return ReplyError(data[2])
 
 
 def build_get_status_read_request() -> bytes:

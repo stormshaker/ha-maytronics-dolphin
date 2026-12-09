@@ -55,12 +55,16 @@ from .const import (
     WORKING_STATUS_RETRY_DELAY_SEC,
 )
 from .status_params import (
+    GET_STATUS_CMD,
+    INTERNAL_PARAMS_CMD,
     InternalParamsSnapshot,
+    ReplyError,
     WorkingStatus,
     build_get_status_read_request,
     build_internal_params_read_request,
     parse_get_status_working,
     parse_internal_params_snapshot,
+    parse_reply_error,
 )
 from .options import get_integration_options
 
@@ -71,6 +75,9 @@ _PS_FAIL_LOG_INTERVAL_SEC = 300.0
 # Keep poll strategies short — long multi-strategy reads block Power on proxies.
 _PS_MAX_STRATEGIES = 2
 _GATT_READ_PROBE_TIMEOUT = 4.0
+# The PS asks the robot before it answers InternalParamsRead. With a robot that
+# does not reply, its error reply came 5.2 s after the request, every time.
+_INTERNAL_PARAMS_TIMEOUT = 7.0
 # HA/ESPHome proxy path often cancels ~20s; fail faster and retry with a fresh ad.
 _COMMAND_SEND_TIMEOUT = 45.0
 # MyDolphin APK writePacketRetryHelper: waitIdle(300) then waitFixedTime(300).
@@ -81,6 +88,11 @@ _APK_WRITE_MAX_ATTEMPTS = 5
 # Confirm power on the same GATT session (no reconnect per attempt).
 _POWER_SAME_SESSION_ATTEMPTS = 6
 _POWER_SAME_SESSION_DELAY_SEC = 0.45
+
+
+# A complete, CRC-valid ConfigParamsRead ACK whose value the parser rejected
+# (for example Cycle_Time 0). The PS has answered; asking again cannot help.
+_ANSWERED_NO_VALUE = object()
 
 
 class _PsFailLogThrottle:
@@ -107,6 +119,9 @@ class DolphinBleConnection:
         self._shutting_down = False
         self.last_get_status_hex: str | None = None
         self.last_internal_hex: str | None = None
+        # Why the PS last refused GetStatusRead / InternalParamsRead, e.g.
+        # ``DOLPHIN_ACK_TIMEOUT``. Cleared by the next good reply.
+        self.robot_link_error: str | None = None
 
     @property
     def command_active(self) -> bool:
@@ -565,6 +580,16 @@ class DolphinBleConnection:
         abort_if_command_pending: bool = False,
     ) -> _T | None:
         per = timeout if timeout is not None else _PS_READ_PER_STRATEGY_TIMEOUT
+        complete_ack = config_params_payload_parser(command_code)
+
+        def _parse_or_answered(data: bytes) -> Any:
+            value = parser(data)
+            if value is not None:
+                return value
+            if complete_ack(data) is not None:
+                return _ANSWERED_NO_VALUE
+            return None
+
         for notify_u, write_u, payload, label, rsp in self._config_params_strategies(
             command_code
         ):
@@ -577,12 +602,18 @@ class DolphinBleConnection:
                     notify_u,
                     write_u,
                     payload,
-                    parser,
+                    _parse_or_answered,
                     timeout=per,
                     pre_write_delay=pre_write_delay,
                     write_with_response=rsp,
                     abort_if_command_pending=abort_if_command_pending,
                 )
+                if got is _ANSWERED_NO_VALUE:
+                    # Do not fall back to the FFF9 strategy: a PS that gets a
+                    # read request on FFF9 sends no ACK and then ignores the
+                    # next request for several seconds (firmware 8.31).
+                    _LOGGER.debug("%s answered with no usable value (%s)", log_label, label)
+                    return None
                 if got is not None:
                     _LOGGER.debug("%s read ok (%s)", log_label, label)
                     return got
@@ -679,6 +710,7 @@ class DolphinBleConnection:
             if abort_if_command_pending and self._command_pending():
                 _LOGGER.debug("%s read aborted (command pending)", log_label)
                 return None
+            started = time.monotonic()
             try:
                 got = await self._read_config_params_notify_once(
                     client,
@@ -691,9 +723,24 @@ class DolphinBleConnection:
                     write_with_response=rsp,
                     abort_if_command_pending=abort_if_command_pending,
                 )
+                if isinstance(got, ReplyError):
+                    # A complete answer: the PS could not get the data from the
+                    # robot. Other characteristics will not change that.
+                    _LOGGER.debug("%s refused by PS: %s", log_label, got.name)
+                    self.robot_link_error = got.name
+                    return None
                 if got is not None:
                     _LOGGER.debug("%s read ok (notify=%s write=%s)", log_label, notify_u, write_u)
+                    self.robot_link_error = None
                     return got
+                _LOGGER.debug(
+                    "%s no reply in %.1f s (notify=%s write=%s rsp=%s)",
+                    log_label,
+                    time.monotonic() - started,
+                    notify_u,
+                    write_u,
+                    rsp,
+                )
             except BleakError as err:
                 _LOGGER.debug("%s BLE error: %s", log_label, err, exc_info=True)
                 continue
@@ -706,7 +753,10 @@ class DolphinBleConnection:
         self,
         client: BleakClient,
     ) -> InternalParamsSnapshot | None:
-        def _capture_internal(data: bytes) -> InternalParamsSnapshot | None:
+        def _capture_internal(data: bytes) -> InternalParamsSnapshot | ReplyError | None:
+            refused = parse_reply_error(data, INTERNAL_PARAMS_CMD)
+            if refused is not None:
+                return refused
             parsed = parse_internal_params_snapshot(data)
             if parsed is not None:
                 self.last_internal_hex = bytes(data).hex()
@@ -719,6 +769,7 @@ class DolphinBleConnection:
             build_internal_params_read_request(),
             _capture_internal,
             "InternalParamsRead",
+            timeout=_INTERNAL_PARAMS_TIMEOUT,
             abort_if_command_pending=True,
         )
         if snap:
@@ -735,7 +786,10 @@ class DolphinBleConnection:
     async def _read_get_status_locked(
         self, client: BleakClient
     ) -> WorkingStatus | None:
-        def _capture_status(data: bytes) -> WorkingStatus | None:
+        def _capture_status(data: bytes) -> WorkingStatus | ReplyError | None:
+            refused = parse_reply_error(data, GET_STATUS_CMD)
+            if refused is not None:
+                return refused
             parsed = parse_get_status_working(data)
             if parsed is not None:
                 self.last_get_status_hex = bytes(data).hex()
@@ -753,6 +807,9 @@ class DolphinBleConnection:
         if working is not None:
             _LOGGER.debug("GetStatusRead parsed: %s", working)
             return working
+        if self.robot_link_error is not None:
+            # The PS already said it has no status; a plain read only fails.
+            return None
         try:
             raw = await asyncio.wait_for(
                 client.read_gatt_char(GET_STATUS_READ_UUID),
@@ -821,15 +878,29 @@ class DolphinBleConnection:
                         return (ps, clean_mode, cycle_time, None, None, None, None)
                     internal: InternalParamsSnapshot | None = None
                     gatt_working: WorkingStatus | None = None
+                    self.robot_link_error = None
                     if ps is not None and ps != PSState.OFF:
-                        internal = await self._read_internal_params_locked(client)
-                        if self._command_pending():
-                            return (ps, clean_mode, cycle_time, None, internal, None, None)
+                        # GetStatusRead first: the PS answers it at once, and
+                        # when it says the robot is not answering, the robot
+                        # cannot answer InternalParamsRead either. On a PS that
+                        # cannot reach the robot, skipping it saves ~20 s a poll.
                         gatt_working = await self._read_get_status_locked(client)
-                        if gatt_working is None and not self._command_pending():
+                        if self._command_pending():
+                            return (ps, clean_mode, cycle_time, gatt_working, None, None, None)
+                        if self.robot_link_error is None:
+                            internal = await self._read_internal_params_locked(client)
+                        if (
+                            gatt_working is None
+                            and self.robot_link_error is None
+                            and not self._command_pending()
+                        ):
                             await asyncio.sleep(WORKING_STATUS_RETRY_DELAY_SEC)
                             gatt_working = await self._read_get_status_locked(client)
-                            if internal is None and not self._command_pending():
+                            if (
+                                internal is None
+                                and self.robot_link_error is None
+                                and not self._command_pending()
+                            ):
                                 internal = await self._read_internal_params_locked(client)
                     if self._command_pending():
                         return (ps, clean_mode, cycle_time, gatt_working, internal, None, None)
